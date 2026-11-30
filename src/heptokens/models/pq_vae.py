@@ -44,7 +44,7 @@ class ProductQuantizer(nn.Module):
 
         self.dim = dim
         self.sub_dim = dim // num_quantizers
-        self.codebook_sizes = codebook_size
+        self.codebook_size = codebook_size
         self.layers = nn.ModuleList([
             VectorQuantize(
                 dim=self.sub_dim,
