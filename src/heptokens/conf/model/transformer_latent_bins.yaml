@@ -1,0 +1,7 @@
+---
+# transformer_vqvae.yaml with latent binning (models/quantizers.py) in place of the ResidualVQ:
+# codebook_dim tokens of num_bins values per element.
+defaults:
+  - transformer_vqvae
+  - override quantizer: latent_bins
+  - _self_

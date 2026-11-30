@@ -1,48 +1,49 @@
-"""PyTorch Lightning wrapper for VQ-VAE with ResidualVQ."""
+"""PyTorch Lightning wrapper for a VQ-VAE with a pluggable quantizer."""
 
 import logging
+from collections.abc import Callable, Mapping
 from typing import Dict, Tuple
 
 import torch
 from lightning import LightningModule
-from vector_quantize_pytorch import ResidualVQ
 
 from heptokens.models.coders import Decoder, Encoder
-from heptokens.models.utils import ScheduledOptimiserMixin
+from heptokens.models.quantizers import Quantizer
+from heptokens.models.utils import ScheduledOptimiserMixin, compute_codebook_utilization
 
 log = logging.getLogger(__name__)
 
 
 class LitVqVae(ScheduledOptimiserMixin, LightningModule):
-    """Lightning Module wrapper for VQ-VAE with ResidualVQ.
+    """Lightning Module for a VQ-VAE: encoder -> quantizer -> decoder.
 
     Args:
-        encoder_hidden_dims: List of hidden dimensions for encoder MLP
-        decoder_hidden_dims: List of hidden dimensions for decoder MLP
-        codebook_size: Number of codes in each codebook
-        codebook_dim: Dimension of each code
-        num_quantizers: Number of residual quantizers
-        commitment_weight: Weight for commitment loss
+        encoder: Partial Encoder, called with input_dim, output_dim=codebook_dim, data_sample
+        decoder: Partial Decoder, called with input_dim=codebook_dim, output_dim, data_sample
+        quantizer: Partial :class:`~heptokens.models.quantizers.Quantizer`, called with
+            ``dim=codebook_dim``, e.g. ``partial(ResidualVQQuantizer, codebook_size=512,
+            num_quantizers=3)`` or ``partial(LatentBins, num_bins=4096, ...)``. In Hydra, a
+            ``quantizer:`` block (see ``conf/model/quantizer/``).
+        codebook_dim: Latent dimension: encoder output, quantizer and decoder input
         learning_rate: Learning rate for optimizer
         reconstruction_weight: Weight for reconstruction loss
         data_sample: Sample data for initialization (optional, for compatibility)
-        n_classes: Number of classes (optional, for compatibility)
-        **kwargs: Additional arguments passed to ResidualVQ
+        **kwargs: Extra hyperparameters (e.g. ``scheduler_interval``)
     """
 
     def __init__(
         self,
         encoder: Encoder,
         decoder: Decoder,
-        codebook_size: int = 1024,
+        quantizer: Callable[..., Quantizer],
         codebook_dim: int = 256,
-        num_quantizers: int = 8,
-        commitment_weight: float = 1.0,
         learning_rate: float = 1e-3,
         reconstruction_weight: float = 1.0,
         optimizer=None,
         scheduler=None,
-        data_sample: torch.Tensor = None,
+        input_key: str = "csts",
+        mask_key: str | None = "mask",
+        data_sample: torch.Tensor | dict = None,
         **kwargs,
     ):
         super().__init__()
@@ -50,25 +51,38 @@ class LitVqVae(ScheduledOptimiserMixin, LightningModule):
 
         self.learning_rate = learning_rate
         self.reconstruction_weight = reconstruction_weight
+        self.mask_key = mask_key
 
-        # Infer input dimension from data_sample if provided
-        if data_sample is not None:
-            input_dim = data_sample["csts"].shape[-1]
+        # Infer input dimension from data_sample if provided.
+        if isinstance(data_sample, Mapping):
+            input_dim = data_sample[input_key].shape[-1]
+        elif data_sample is not None:
+            input_dim = data_sample.shape[-1]
         else:
             input_dim = 3  # Default for now
 
         # Declare encoder
-        self.encoder = encoder(input_dim=input_dim, output_dim=codebook_dim)
-        # Declare decoder
-        self.decoder = decoder(input_dim=codebook_dim, output_dim=input_dim)
-
-        # Vector quantization
-        self.vector_quantization = ResidualVQ(
-            dim=codebook_dim,
-            codebook_size=codebook_size,
-            num_quantizers=num_quantizers,
-            commitment=commitment_weight,
+        self.encoder = encoder(
+            input_dim=input_dim, output_dim=codebook_dim, data_sample=data_sample
         )
+        # Declare decoder
+        self.decoder = decoder(
+            input_dim=codebook_dim, output_dim=input_dim, data_sample=data_sample
+        )
+        self.vector_quantization = quantizer(dim=codebook_dim)
+
+    @property
+    def codebook_size(self) -> int:
+        """Values each token can take."""
+        return self.vector_quantization.codebook_size
+
+    def _mask_indices(self, indices: torch.Tensor, batch: Dict[str, torch.Tensor]):
+        """Set tokens at padded positions to -1. The mask is optional; some modalities have
+        no padding, and mask_key may be None to disable masking entirely."""
+        mask = batch.get(self.mask_key)
+        if mask is not None:
+            indices = indices.masked_fill(~mask.unsqueeze(-1), -1)
+        return indices
 
     def encode(
         self, batch: Dict[str, torch.Tensor]
@@ -80,23 +94,25 @@ class LitVqVae(ScheduledOptimiserMixin, LightningModule):
                 and 'mask' tensor of shape [batch_size, n_csts]
 
         Returns:
-            z_q: Quantized embeddings of shape [n_valid, codebook_dim]
-            indices: Indices of shape [n_valid, num_quantizers]
-            commit_loss: Commitment loss tensor
+            z_q: Quantized embeddings of shape [batch_size, n_csts, codebook_dim]
+            indices: Tokens of shape [batch_size, n_csts, num_quantizers], -1 where masked
+            commit_loss: Scalar quantizer loss
         """
-
-        # Encode
         z_e = self.encoder(batch)  # [batch_size, n_csts, codebook_dim]
+        # The quantizer gets the mask so training updates (e.g. dead-code revival) can
+        # ignore padding.
+        z_q, indices, commit_loss = self.vector_quantization(z_e, mask=batch.get(self.mask_key))
+        return z_q, self._mask_indices(indices, batch), commit_loss
 
-        # Quantize
-        z_q, indices_batched, commit_loss = self.vector_quantization(z_e)
+    @torch.no_grad()
+    def encode_indices(self, batch: Dict[str, torch.Tensor]) -> torch.Tensor:
+        """Tokens only, via the quantizer's inference path (no training state updates).
 
-        # Move dimensions [n_codes, batch_dim, n_csts] -> [batch_dim, n_csts, n_codes]
-        indices = indices_batched.permute(1, 2, 0).contiguous()
-        # Set masked positions to -1
-        indices = indices.masked_fill(~batch["mask"].unsqueeze(-1), -1)
-
-        return z_q, indices, commit_loss.mean()
+        Returns:
+            indices: [batch_size, n_csts, num_quantizers], -1 where masked
+        """
+        indices = self.vector_quantization.encode_indices(self.encoder(batch))
+        return self._mask_indices(indices, batch)
 
     def decode(self, z_q: torch.Tensor, batch: Dict[str, torch.Tensor]) -> torch.Tensor:
         """Decode quantized embeddings.
@@ -148,20 +164,24 @@ class LitVqVae(ScheduledOptimiserMixin, LightningModule):
         self.log("train/recon_loss", recon_loss, prog_bar=True)
         self.log("train/commit_loss", commit_loss, prog_bar=True)
 
-        # TODO: put this back later
-        # # Log codebook usage
-        # unique_codes_per_quantizer = []
-        # for q in range(indices.shape[-1]):
-        #     unique_codes = indices[:, q].unique().numel()
-        #     unique_codes_per_quantizer.append(unique_codes)
-        #     self.log(f"train/unique_codes_q{q}", float(unique_codes))
+        # Log any per-decoder loss breakdown (e.g. CellDecoder's weighted vs
+        # unweighted energy MSE and the configured energy_loss_alpha).
+        self._log_decoder_metrics("train")
 
-        # self.log(
-        #     "train/avg_unique_codes",
-        #     float(sum(unique_codes_per_quantizer) / len(unique_codes_per_quantizer)),
-        # )
+        # Log codebook utilization per quantizer
+        utils = compute_codebook_utilization(indices, batch.get(self.mask_key), self.codebook_size)
+        for q, u in enumerate(utils):
+            self.log(f"train/codebook_util_q{q}", u)
+        self.log("train/codebook_util_avg", sum(utils) / len(utils))
 
         return total_loss
+
+    def _log_decoder_metrics(self, stage: str) -> None:
+        """Log the decoder's optional ``last_metrics`` breakdown, if present."""
+        extra = getattr(self.decoder, "last_metrics", None)
+        if extra:
+            for name, value in extra.items():
+                self.log(f"{stage}/{name}", value)
 
     def validation_step(
         self, batch: Dict[str, torch.Tensor], batch_idx: int
@@ -184,8 +204,22 @@ class LitVqVae(ScheduledOptimiserMixin, LightningModule):
         self.log("val/recon_loss", recon_loss, prog_bar=True)
         self.log("val/commit_loss", commit_loss, prog_bar=True)
 
+        # Log any per-decoder loss breakdown (see training_step).
+        self._log_decoder_metrics("val")
+
+        # Log codebook utilization per quantizer
+        utils = compute_codebook_utilization(indices, batch.get(self.mask_key), self.codebook_size)
+        for q, u in enumerate(utils):
+            self.log(f"val/codebook_util_q{q}", u)
+        self.log("val/codebook_util_avg", sum(utils) / len(utils))
+
         return {"val_loss": total_loss, "indices": indices}
 
-    def predict_step(self, batch: Dict[str, torch.Tensor], batch_idx: int) -> torch.Tensor:
-        """Predict step returns indices."""
-        return self(batch)
+    def predict_step(
+        self, batch: Dict[str, torch.Tensor], batch_idx: int
+    ) -> Dict[str, torch.Tensor]:
+        """Predict step returns indices, labels, and eventNumber if available."""
+        result = {"indices": self.encode_indices(batch), "labels": batch["labels"]}
+        if "eventNumber" in batch:
+            result["eventNumber"] = batch["eventNumber"]
+        return result

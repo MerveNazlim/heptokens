@@ -1,5 +1,4 @@
 # heptokens
-High-energy physics quantization and tokenization framework.
 
 [![pytorch](https://img.shields.io/badge/-PyTorch-EE4C2C?logo=pytorch&logoColor=white)](https://pytorch.org/)
 [![lightning](https://img.shields.io/badge/-Lightning-792EE5?logo=lightning&logoColor=white)](https://lightning.ai/)
@@ -7,225 +6,466 @@ High-energy physics quantization and tokenization framework.
 [![wandb](https://img.shields.io/badge/-WandB-orange?logo=weightsandbiases&logoColor=white)](https://wandb.ai)
 [![pixi](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/prefix-dev/pixi/main/assets/badge/v0.json)](https://pixi.sh)
 
-This repository is built around Hydra configs, Lightning training loops, and Pixi-managed environments.
+Tokenize HEP physics objects (jets, tracks, calorimeter clusters, …) with residual VQ-VAEs.
+
+`heptokens` is an installable Python library. It ships:
+- **Data classes** — generic HDF5 datasets and Lightning DataModules for structured (object + constituent) and flat (dense, maskless) data.
+- **VQ-VAE model** — `LitVqVae` wrapping `ResidualVQ` with pluggable encoder/decoder.
+- **CLI entry points** — `heptokens-fit-preprocessors`, `heptokens-train`, and `heptokens-export` for Hydra-configured preprocessing, training, and tokenization runs.
 
 ## Quick Start
-1. Install [Pixi](https://pixi.sh/latest/installation/).
-2. Clone the repo and `cd` to the top-level directory.
-3. Create/use the environment:
+
+### 1. Install
 
 ```bash
-pixi shell
+pip install heptokens
 ```
 
-or run commands without entering a shell:
+Or, for development with a [Pixi](https://pixi.sh/latest/installation/)-managed environment:
 
 ```bash
-pixi run python scripts/train.py ...
+git clone <repo>
+cd heptokens
+pixi shell          # activates the environment
 ```
 
-To see a simple example that demonstrates the low level API take a look at```scripts/simple_demo.py```
+### 2. Write your datamodule config
 
-## Data
+Create a YAML file describing your data. This is the only config you must supply — the library bundles everything else (model, callbacks, trainer).
 
-The initial training datasets for this project have been taken from here: https://opendata.cern.ch/record/93940
+```yaml
+# my_configs/datamodule/my_jets.yaml
+_target_: heptokens.data.structured_array.StructuredArrayModule
+dataset:
+  _target_: heptokens.data.structured_array.StructuredArrayHDF5Dataset
+  _partial_: true
+  file_path: /path/to/data.h5
+  obj_group: jets
+  set_group: tracks
+  obj_features: [pt, eta, phi]
+  set_features: [pt, deta, dphi, d0, z0]
+  label_key: HadronConeExclTruthLabelID
+  mask_key: valid
+train_frac: 0.7
+val_frac: 0.15
+test_frac: 0.15
+batch_size: 1024
+num_workers: 4
+```
+
+Your HDF5 must have this layout (see `StructuredArrayHDF5Dataset` for full docs):
+
+```
+<obj_group>/
+    <feature>: float [N]
+    <label_key>: int [N]
+<set_group>/
+    <feature>: float [N, max_elements]
+    <mask_key>: bool [N, max_elements]
+```
+
+### 3. Fit preprocessors
+
+The VQ-VAE expects normalised inputs. Use the `heptokens-fit-preprocessors` CLI to fit sklearn scalers on your training data and save them as joblib files:
+
+```bash
+heptokens-fit-preprocessors -cd /path/to/my_configs \
+  datamodule=my_jets \
+  output_dir=resources
+```
+
+Dataset-specific options (which modes to fit, which features to log-scale, etc.) live in a `preprocessing:` block inside your datamodule config so they don't need to be repeated on every invocation:
+
+```yaml
+# my_configs/datamodule/my_jets.yaml
+_target_: heptokens.data.structured_array.StructuredArrayModule
+set_features: [pt, deta, dphi, d0, z0]
+...
+preprocessing:
+  cst_modes: [quantile, log_quantile]
+  cst_log_feature_indices: [pt]   # resolved via set_features — no separate feature list needed
+  fit_jets: true
+```
+
+Then just run:
+
+```bash
+heptokens-fit-preprocessors -cd /path/to/my_configs \
+  datamodule=my_jets \
+  output_dir=resources
+```
+
+Individual keys can still be overridden on the CLI with `datamodule.preprocessing.<key>=...`:
+
+```bash
+heptokens-fit-preprocessors -cd /path/to/my_configs \
+  datamodule=my_jets \
+  datamodule.preprocessing.cst_modes=[quantile,log_quantile]
+```
+
+This saves `resources/cst_<mode>.joblib` (and `resources/jet_<mode>.joblib` when `fit_jets=true`) and writes `resources/preprocessor_config.yaml` with the file paths. Then add them to your datamodule config:
+
+```yaml
+# append to my_configs/datamodule/my_jets.yaml
+transforms:
+  preprocess:
+    _target_: heptokens.data.collation.preprocess_batch
+    _partial_: true
+    cst_fn:
+      _target_: joblib.load
+      filename: resources/cst_quantiles.joblib
+    jet_fn:
+      _target_: joblib.load
+      filename: resources/jet_quantiles.joblib
+```
+
+See [Preprocessing](#preprocessing) for available modes and details.
+
+### 4. Train
+
+```bash
+heptokens-train -cd /path/to/my_configs \
+  datamodule=my_jets \
+  project_name=my_project \
+  network_name=run_01 \
+  output_dir=results
+```
+
+### 5. Export tokens
+
+```bash
+heptokens-export -cd /path/to/my_configs \
+  datamodule=my_jets \
+  ckpt_path=results/my_project/run_01/checkpoints/last.ckpt \
+  output_dir=results/tokens
+```
+
+Output is an `.npz` with `indices [N, n_csts, num_quantizers]`, `labels [N]`, and `codebooks [Q, K, D]`.
+
+### Python API
+
+For scripting or notebooks without Hydra:
+
+```python
+from heptokens.data.structured_array import StructuredArrayHDF5Dataset
+from functools import partial
+
+from heptokens.models.vq_vae import LitVqVae
+from heptokens.models.quantizers import ResidualVQQuantizer
+from heptokens.models.coders import Encoder, Decoder
+import lightning as L
+from torch.utils.data import DataLoader
+
+ds = StructuredArrayHDF5Dataset(
+    "data.h5",
+    obj_group="jets",      set_group="tracks",
+    obj_features=["pt", "eta", "phi"],
+    set_features=["pt", "eta", "phi"],
+    mask_key="valid",      label_key=None,
+)
+loader = DataLoader(ds, batch_size=256, shuffle=True)
+
+sample = next(iter(loader))["csts"]          # [B, N, 3]
+model = LitVqVae(
+    encoder=Encoder, decoder=Decoder,
+    quantizer=partial(ResidualVQQuantizer, codebook_size=512, num_quantizers=4),
+    codebook_dim=64,
+    data_sample=sample,
+)
+
+trainer = L.Trainer(max_epochs=10, logger=False)
+trainer.fit(model, loader)
+
+batch = next(iter(loader))
+z_q, indices, _ = model.encode(batch)   # indices: [B, N, num_quantizers]
+```
+
+## CLI Reference
+
+All three commands are Hydra-based. Use `-cd` to point at your experiment's config directory containing the `datamodule/` folder. All other configs (model, callbacks, trainer) are bundled.
+
+### Full workflow
+
+```bash
+# 1. Fit scalers on training data
+heptokens-fit-preprocessors -cd /path/to/my_configs \
+  datamodule=my_jets \
+  output_dir=resources
+
+# 2. Wire the saved joblib paths into your datamodule config
+#    (see resources/preprocessor_config.yaml for the generated snippet)
+
+# 3. Train the VQ-VAE
+heptokens-train -cd /path/to/my_configs \
+  datamodule=my_jets \
+  project_name=my_project \
+  network_name=run_01 \
+  output_dir=results
+
+# 4. Export tokens from a trained checkpoint
+heptokens-export -cd /path/to/my_configs \
+  datamodule=my_jets \
+  ckpt_path=results/my_project/run_01/checkpoints/last.ckpt \
+  output_dir=results/tokens
+```
+
+```bash
+# Without installing (pixi environment):
+pixi run python -m heptokens.fit_preprocessors -cd /path/to/my/configs datamodule=my_jets ...
+pixi run python -m heptokens.train -cd /path/to/my/configs datamodule=my_jets ...
+pixi run python -m heptokens.export_tokens -cd /path/to/my/configs datamodule=my_jets ...
+```
+
+### Bundled configs — `heptokens-train` / `heptokens-export`
+
+| Group | Location | Description |
+|---|---|---|
+| `model` | `src/heptokens/conf/model/` | `vqvae`, `transformer_vqvae`, `classifier`, … |
+| `model/quantizer` | `src/heptokens/conf/model/quantizer/` | VQ-VAE bottleneck: `residual_vq` (default), `latent_bins`. Swap with e.g. `model/quantizer=latent_bins` |
+| `callbacks` | `src/heptokens/conf/callbacks/` | `pretrain`, `encode`, `classify`, … |
+
+`datamodule` is not bundled — it is experiment-specific. See `StructuredArrayModule` in `src/heptokens/data/structured_array.py` for the constructor args.
+
+### Bundled configs — `heptokens-fit-preprocessors`
+
+The command ships `src/heptokens/conf/fit_preprocessors.yaml` with these key options:
+
+Top-level keys (set on the CLI or in your own `fit_preprocessors.yaml`):
+
+| Key | Default | Description |
+|---|---|---|
+| `output_dir` | `resources` | Directory to write joblib files and the config snippet |
+| `max_batches` | — | Limit training batches used for fitting (null = full dataset) |
+
+`preprocessing:` block keys (set inside your datamodule config, or via `datamodule.preprocessing.<key>=...` on the CLI):
+
+| Key | Default | Description |
+|---|---|---|
+| `cst_modes` | `[quantile, standard]` | Scaler modes to fit for constituents |
+| `jet_modes` | `[quantile, standard]` | Scaler modes to fit for jet-level features |
+| `fit_jets` | `false` | Set `true` to also fit jet-level scalers |
+| `cst_log_feature_indices` | — | Features to log-scale before the main transform (names resolved via `set_features`, or indices) |
+| `jet_log_feature_indices` | — | Same for jet features (names resolved via `obj_features`) |
+| `n_quantiles` | `500` | Number of quantiles for `QuantileTransformer` |
+| `log_offset` | `1.0` | Offset in `log(x + offset)` |
+
+### Output layout
+
+```
+<output_dir>/<project_name>/<network_name>/
+    checkpoints/
+    full_config.yaml      # saved for reproducibility / resume
+```
+
+### Resuming a run
+
+```bash
+heptokens-train -cd /path/to/my/configs \
+  full_resume=true ckpt_flag=last.ckpt \
+  output_dir=... project_name=... network_name=...
+```
+
+Or from an explicit checkpoint path:
+
+```bash
+heptokens-train -cd /path/to/my/configs \
+  full_resume=false ckpt_path=/abs/path/to/last.ckpt \
+  datamodule=my_atlas output_dir=... project_name=... network_name=...
+```
 
 ## Repository Layout
-- `scripts/`: entry points for training, preprocessing, plotting, and profiling.
-- `configs/`: Hydra config groups for models, callbacks, datamodules, and training defaults.
-- `src/heptokens/`: library code (models, dataloaders, callbacks, utilities).
-- `workflow/`: Snakemake workflows for larger experiment grids.
-- `profiles/`: Snakemake executor profiles (`local`, `s3df`/Slurm).
 
-## Data and Preprocessing
-Preprocessing files are required before normal training runs.
-
-The training config expects:
-- an input HDF5 jet dataset via `datamodule.data_path`
-- preprocessing transformers (`cst_fn`, `jet_fn`) for `preprocess_batch`
-
-Generate transformers with:
-
-```bash
-pixi run python scripts/get_preprocessing.py \
-  --file_path /path/to/dataset.h5 \
-  --num_jets 1000000 \
-  --cst_mode log_quantile \
-  --jet_mode log_quantile \
-  --output_dir /path/to/resources
+```
+src/heptokens/
+    data/
+        structured_array.py     # StructuredArrayHDF5Dataset / StructuredArrayModule
+        flat_array.py           # FlatArrayHDF5Dataset / FlatArrayModule (dense, no mask)
+        base.py                 # BaseMapModule (shared DataLoader logic)
+        collation.py, transforms.py
+    models/
+        vq_vae.py               # LitVqVae
+        quantizers.py           # Quantizer interface + ResidualVQQuantizer, LatentBins
+        coders.py               # Encoder, Decoder (base classes + default MLP impl)
+        new_modality_coders.py  # template for custom encoders/decoders
+        classifier.py, transformer.py, …
+    conf/                       # bundled Hydra configs (model, callbacks)
+    callbacks/                  # Lightning callbacks
+    utils/
+    train.py                    # heptokens-train entry point
+    export_tokens.py            # heptokens-export entry point
+    fit_preprocessors.py        # heptokens-fit-preprocessors entry point
+tests/
+profiles/                       # Slurm executor profiles for pixi tasks
 ```
 
-Then pass transformer files into training:
+## Adding a New Modality
 
-```bash
-datamodule.transforms.preprocess.cst_fn.filename=/path/to/cst_quantiles.joblib
-datamodule.transforms.preprocess.jet_fn.filename=/path/to/jet_quantiles.joblib
+A modality is any input representation with its own data format, token definition, and reconstruction metric. The VQ-VAE core (`LitVqVae` and its quantizer) is modality-agnostic and never changes.
+
+### Token strategy
+
+| Data type | Token strategy |
+|---|---|
+| Sparse set (tracks, clusters, PFOs) | One token per object. Boolean validity mask for variable-length padding. |
+| Dense grid (η-φ image, calorimeter towers) | Fixed-size patching in `__getitem__`. Each patch is one token. No mask needed if all patches are always valid. |
+
+### Checklist
+
+**1. Dataset / DataModule** — `src/heptokens/data/<modality>.py`
+
+See `StructuredArrayModule` or `FlatArrayModule` for reference implementations.
+- `MyDataset.__getitem__` returns a dict: constituent tensor + optional bool mask.
+- `MyDataModule` extends `BaseMapModule`; implement `setup()` and `get_data_sample()`.
+
+**2. Encoder / Decoder** — `src/heptokens/models/<modality>_coders.py`
+
+Start from `src/heptokens/models/new_modality_coders.py`.
+- Extend `Encoder` and `Decoder` from `heptokens.models.coders`.
+- `Encoder.forward(batch)` → `[B, N, codebook_dim]`, masked positions zeroed.
+- `Decoder.compute_loss(z_q, batch)` → scalar loss.
+- Set `self.input_key` and `self.mask_key` to match your dataset's output keys.
+
+**3. Model config** — `src/heptokens/conf/model/<modality>_vqvae.yaml`
+
+Start from `src/heptokens/conf/model/new_modality_vqvae.yaml`.
+Point `encoder._target_` and `decoder._target_` at your new classes.
+
+**4. Datamodule config** — in your experiment repo's config directory
+
+```yaml
+# my_configs/datamodule/my_modality.yaml
+_target_: heptokens.data.<modality>.MyDataModule
+data_path: /path/to/data.h5
+batch_size: 512
+num_workers: 4
+# ... your fields
 ```
 
-Important path note:
-- `configs/hydra/default.yaml` sets `hydra.job.chdir=true`, so relative paths can be resolved from the run directory (`<output_dir>/<project>/<network>`), not the repo root.
-- Prefer absolute transformer paths in CLI overrides.
+**5. Callbacks config** *(optional)* — `src/heptokens/conf/callbacks/<modality>_encode.yaml`
 
-## First Run Sequence
-1. Build preprocessing transformers with `scripts/get_preprocessing.py`.
-2. Launch training with transformer paths passed via Hydra overrides.
+For physical-space reconstruction metrics, subclass `BaseReconstructionMonitor`:
 
-## Core Training Pattern
-All training is launched via `scripts/train.py` + Hydra overrides:
+```python
+from heptokens.callbacks.recon import BaseReconstructionMonitor
 
-```bash
-pixi run python scripts/train.py \
-  model=vqvae \
-  callbacks=encode \
-  datamodule=atlas_mappable \
-  project_name=my_project \
-  network_name=my_run \
-  output_dir=/path/to/results
+class MyMonitor(BaseReconstructionMonitor):
+    def __init__(self, inverse_fn, **kwargs):
+        super().__init__(input_key="my_key", mask_key=None, **kwargs)
+        self.inverse_fn = inverse_fn
+
+    def compute_and_log_metrics(self, trainer, pl_module, batch, batch_idx):
+        import torch as T
+        with T.no_grad():
+            z_q = pl_module.encode(batch)[0]
+            recon = pl_module.decode(z_q, batch)
+        orig = self.inverse_fn(batch["my_key"].cpu())
+        reco = self.inverse_fn(recon.cpu())
+        pl_module.log("val/my_mae_unscaled", T.mean(T.abs(orig - reco)))
 ```
 
-Output structure is:
-
-`<output_dir>/<project_name>/<network_name>/`
-
-and includes checkpoints and `full_config.yaml` for reproducibility/resume.
-
-## Common Runs
-Train tokenizer (VQ-VAE):
+**Train:**
 
 ```bash
-pixi run python scripts/train.py \
-  model=vqvae callbacks=encode \
-  datamodule.num_jets=100000 \
-  trainer.max_epochs=30
+heptokens-train -cd /path/to/my/configs \
+  model=<modality>_vqvae callbacks=<modality>_encode \
+  datamodule=<modality> trainer.max_epochs=30
 ```
 
-Train classifier on raw features:
+### Common pitfalls
 
-```bash
-pixi run python scripts/train.py \
-  model=feature_classifier callbacks=classify \
-  trainer.max_epochs=30
+- **`input_key` mismatch**: The encoder reads `batch[self.input_key]`. Set it consistently in the dataset and encoder.
+- **`n_classes` not needed for VQ-VAE**: Omit or set to `null` in your datamodule config.
+- **Mask dtype**: The mask must be `bool`, shape `[B, N]`. Float/int masks will silently produce wrong results.
+- **Dense grids**: Make sure `N` (number of patches) is fixed across samples so batches stack without a mask.
+
+---
+
+## Adding a New Quantizer
+
+The quantizer is the VQ-VAE bottleneck that turns encoder outputs into tokens. `LitVqVae`,
+token export and the TorchScript inference modules only use the `Quantizer` interface in
+`src/heptokens/models/quantizers.py`, so a new tokenization scheme is one class plus one config:
+
+```python
+from heptokens.models.quantizers import Quantizer
+
+class MyQuantizer(Quantizer):
+    def __init__(self, *, dim: int, ...):    # LitVqVae passes dim=codebook_dim
+        super().__init__()
+        self.num_quantizers = ...            # tokens per element (Q)
+        self.codebook_size = ...             # values per token (K)
+
+    def forward(self, z_e, mask=None):       # -> z_q [..., dim], indices [..., Q], scalar loss
+        ...
+
+    def codebooks(self):                     # -> [Q, K, dim]: z_q = sum_q codebooks[q, indices[..., q]]
+        ...
+
+    def index_encoder(self):                 # -> TorchScript-able nn.Module: z_e -> indices
+        ...
 ```
 
-Train classifier on learned tokens:
-
-```bash
-pixi run python scripts/train.py \
-  model=token_classifier callbacks=classify \
-  model.tokenizer_ckpt=/path/to/tokenizer/checkpoints/last.ckpt \
-  trainer.max_epochs=30
+```yaml
+# src/heptokens/conf/model/quantizer/my_quantizer.yaml
+_target_: heptokens.models.my_quantizer.MyQuantizer
+_partial_: true
+# ... constructor arguments except dim
 ```
 
-## W&B Logging
-The default logger is `WandbLogger` in `configs/train.yaml`.
+Then train with `model/quantizer=my_quantizer`. `ResidualVQQuantizer` and `LatentBins` are the
+reference implementations, and `SignQuantizer` in `tests/test_quantizers.py` is a minimal one.
 
-Useful overrides:
+## Preprocessing
 
-```bash
-logger.entity=<your_username_or_team>
-logger.project=<project_name>
-logger.offline=true
+The VQ-VAE expects normalised inputs. The library provides sklearn-based scalers in `heptokens.data.transforms` and a batch-level application function in `heptokens.data.collation`. The workflow is: **fit offline → save as joblib → load in your Hydra config** (shown in [Quick Start step 3](#3-fit-preprocessors)).
+
+### How it connects
+
+`BaseMapModule` accepts a `transforms` kwarg. When set, it wraps the DataLoader's collate function so transforms run on every batch automatically — no manual intervention at train time.
+
+### Available modes (`create_preprocessing_transformer`)
+
+| Mode | Description |
+|------|-------------|
+| `"quantile"` | `QuantileTransformer` on all features |
+| `"standard"` | `StandardScaler` on all features |
+| `"log_quantile"` | Log-scale selected features, then quantile-transform all |
+| `"log_standard"` | Log-scale selected features, then standard-scale all |
+
+Parameters: `mode`, `log_feature_indices` (which features to log-scale), `n_quantiles`, `log_offset`.
+
+### Inverse transforms
+
+For evaluating reconstruction quality in physical units:
+
+```python
+from heptokens.data.collation import inverse_preprocess_batch
+
+original = inverse_preprocess_batch(batch, cst_fn=cst_scaler, jet_fn=jet_scaler)
 ```
 
-## Resume Runs
-Use `full_resume=true` only if the previous run saved `full_config.yaml` in the expected run directory.
-This works best when the original run used an absolute `output_dir` and you reuse the same
-`output_dir`, `project_name`, and `network_name`.
-Also, ensure that `trainer.max_epochs` exceeds the current epoch.
-
-```bash
-pixi run python scripts/train.py \
-  full_resume=true \
-  ckpt_flag=last.ckpt \
-  output_dir=/path/to/results \
-  project_name=my_project \
-  network_name=my_run
-```
-
-If `full_resume` cannot find the prior config, resume directly from a checkpoint path:
-
-```bash
-pixi run python scripts/train.py \
-  full_resume=false \
-  ckpt_path=/abs/path/to/checkpoints/last.ckpt \
-  model=vqvae \
-  callbacks=encode \
-  output_dir=/path/to/results \
-  project_name=my_project \
-  network_name=my_run
-```
-
-## Snakemake Workflows
-End-to-end experiment workflows are in:
-- `workflow/Snakefile`
-- `workflow/preprocessing.smk`
-
-Run locally:
-
-```bash
-pixi run snakemake -s workflow/Snakefile --profile profiles/local
-```
-
-Run on Slurm:
-
-```bash
-pixi run snakemake -s workflow/Snakefile --profile profiles/s3df
-```
-
-
-## Hydra Reference
-Main training entry point:
-- `scripts/train.py`
-
-Top-level config:
-- `configs/train.yaml`
-
-Config groups:
-- `configs/model/*.yaml`
-- `configs/callbacks/*.yaml`
-- `configs/datamodule/*.yaml`
-- `configs/hydra/default.yaml`
-
-Hydra override pattern:
-- choose config groups: `model=vqvae callbacks=encode datamodule=atlas_mappable`
-- override scalar values: `trainer.max_epochs=30`
-- use `+key=value` only when adding a new key that does not already exist
-
-Common high-value overrides:
-
-```bash
-output_dir=/path/to/results project_name=my_project network_name=my_run
-logger.entity=<username_or_team>
-trainer.max_epochs=30 trainer.check_val_every_n_epoch=1
-datamodule.transforms.preprocess.cst_fn.filename=/path/to/cst_quantiles.joblib
-datamodule.transforms.preprocess.jet_fn.filename=/path/to/jet_quantiles.joblib
-```
-
-## Reconstruction Callback Settings
-For `callbacks=encode`, reconstruction monitoring is configured in `configs/callbacks/encode.yaml`. For `callbacks=classify`, monitoring is configured in `configs/callbacks/classify.yaml`.
-
+---
 
 ## Troubleshooting
+
 ### DataLoader workers exit unexpectedly
-- start with `datamodule.num_workers=0` to confirm worker issue
-- set `datamodule.pin_memory=false` if worker shutdown/restart appears unstable
-- set `trainer.reload_dataloaders_every_n_epochs=0` to avoid costly per-epoch dataloader rebuild
+- Set `num_workers=0` to confirm worker issue.
+- Set `pin_memory=False` if worker shutdown appears unstable.
 
 ### Training becomes slow
-- set `trainer.reload_dataloaders_every_n_epochs=0`
-- tune `datamodule.num_workers`, `datamodule.batch_size`, `datamodule.pin_memory`
-- use `scripts/profile_dataloader.py` to profile dataloading throughput
+- Tune `num_workers`, `batch_size`, `pin_memory`.
+- Avoid `reload_dataloaders_every_n_epochs=1` on iterable datasets unless necessary.
 
 ### W&B run lands under wrong account
-- set `logger.entity=<username_or_team>`
+- Override `logger.entity=<username_or_team>` when calling `heptokens-train`.
 
 ### Debugger uses wrong Python interpreter
-- use `.vscode/launch.json`
-- set `"python": "${workspaceFolder}/.pixi/envs/default/bin/python"`
+- Use `.vscode/launch.json` with `"python": "${workspaceFolder}/.pixi/envs/default/bin/python"`.
+
+---
 
 ## Resources
 - [Pixi documentation](https://pixi.sh/)
-- [Snakemake documentation](https://snakemake.readthedocs.io/en/stable/)
 - [Reproducible Machine Learning Workflows for Scientists, Matthew Feickert, 2025](https://carpentries-incubator.github.io/reproducible-ml-workflows/)
 - [Good ML project structure](https://github.com/mattcleigh/JetSSL-Lite/tree/master)
 
