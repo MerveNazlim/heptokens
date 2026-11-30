@@ -64,33 +64,6 @@ Your HDF5 must have this layout (see `StructuredArrayHDF5Dataset` for full docs)
     <mask_key>: bool [N, max_elements]
 ```
 
-#### Stream one object collection from several HDF5 files
-
-For event-major files, list the inputs in a fixed order and give the full paths to one
-collection's features and validity mask. Each has shape `[events, elements]`. Optional
-event fields (for example integer labels or event numbers) have shape `[events]`.
-Features can live in different groups. Paths also support fields of compound datasets.
-Files must agree on the number of padded object slots for the selected collection.
-
-```yaml
-# datamodule/event_files.yaml
-_target_: heptokens.data.event_hdf5.EventHDF5Module
-data_paths: [run1.h5, run2.h5]
-feature_paths: [objects/pt, objects/eta]
-mask_path: objects/valid
-event_fields: {eventNumber: events/id, labels: events/label}
-batch_size: 64
-num_workers: 2
-```
-
-Use this config with `heptokens-train`. The default batch keys are `csts` and `mask`.
-A seeded permutation of all file rows selects training, validation and test events
-(default 70/15/15); keep the file order and seed fixed to reproduce the split.
-One training process can use multiple dataloader workers. Each worker mixes up to
-`file_window` files, reading at most `chunk_size` events from each at a time.
-Only split indices scale with the total number of events. Validation and test
-iterate without shuffling. Include a `labels` field if using the existing NPZ exporter.
-
 ### 3. Fit preprocessors
 
 The VQ-VAE expects normalised inputs. Use the `heptokens-fit-preprocessors` CLI to fit sklearn scalers on your training data and save them as joblib files:
