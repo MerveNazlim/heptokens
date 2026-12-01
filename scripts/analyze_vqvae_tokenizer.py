@@ -1058,36 +1058,6 @@ def load_analysis_model(
 ) -> LitVqVae:
     ckpt = find_checkpoint(run_dir, checkpoint)
 
-    raw = torch.load(ckpt, weights_only=False, map_location="cpu")
-    state_dict = raw["state_dict"]
-    sizes = []
-    i = 0
-    while f"vector_quantization.layers.{i}.embed" in state_dict:
-        sizes.append(state_dict[f"vector_quantization.layers.{i}.embed"].shape[1])
-        i += 1
-    
-    if not sizes:
-        for pq_template in (
-            "product_quantization.layers.{i}.embed",
-            "product_quantization.codebooks.{i}",
-            "product_quantization.{i}.embed",
-            "quantizer.codebooks.{i}",
-        ):
-            i = 0
-            while pq_template.format(i=i) in state_dict:
-                t = state_dict[pq_template.format(i=i)]
-                sizes.append(int(t.shape[0]))  # [n_codes, embed_dim]
-                i += 1
-            if sizes:
-                break
-
-    if sizes:
-        patched = sizes[0] if len(set(sizes)) == 1 else sizes
-        raw["hyper_parameters"]["codebook_size"] = patched
-        if isinstance(patched, list):
-            raw["hyper_parameters"]["codebook_size_per_subspace"] = patched
-        torch.save(raw, ckpt)
-
     log.info("Loading %s with %s", ckpt, model_cls.__name__)
     model = model_cls.load_from_checkpoint(ckpt, map_location=device)
     model.to(device)

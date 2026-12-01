@@ -235,10 +235,10 @@ def main() -> None:
                 event_cap, int(configured_cap)
             )
         event_selections = training_event_masks(
-            args.h5_files, input_paths[0], cfg, event_cap, args.seed
+            h5_files, input_paths[0], cfg, event_cap, args.seed
         )
     objects = read_valid_objects(
-        h5_files=args.h5_files,
+        h5_files=h5_files,
         input_paths=input_paths,
         mask_path=mask_path,
         max_objects=args.max_objects,
@@ -272,7 +272,7 @@ def main() -> None:
         "log_feature_indices": log_indices,
         "log_offset": args.log_offset,
         "n_objects_fit": int(len(objects)),
-        "h5_files": args.h5_files,
+        "h5_files": h5_files,
         "fit_split": args.fit_split,
         "seed": args.seed,
         "num_events_per_file": event_cap,
