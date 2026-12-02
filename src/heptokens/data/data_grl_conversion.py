@@ -8,7 +8,7 @@ split.  Runners remain responsible for file staging and process lifecycle.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import hashlib
 from typing import Mapping
 
@@ -30,19 +30,6 @@ DEFAULT_EVENT_TOKEN_INPUTS = (
     "common/met/phi",
     "common/met/sumet",
 )
-
-DEFAULT_Q1_TOKENIZER_SPEC = {
-    object_name: (16_384, 1) for object_name in DEFAULT_OBJECT_ORDER
-}
-
-DEFAULT_Q8_TOKENIZER_SPEC = {
-    "electrons": (2_048, 8),
-    "muons": (2_048, 8),
-    "taus": (4_096, 8),
-    "photons": (2_048, 8),
-    "jets": (2_048, 8),
-    "tracks": (4_096, 8),
-}
 
 
 def stable_source_hash(value: str) -> np.uint64:
@@ -82,15 +69,7 @@ class DataGrlConversionModule:
     cls_token_id: int = 1
     sep_token_id: int = 2
     mask_token_id: int = 3
-    q1_vocab_size: int = 98_820
-    q8_vocab_size: int = 131_588
     require_real_data: bool = True
-    q1_tokenizer_spec: Mapping[str, tuple[int, int]] = field(
-        default_factory=lambda: dict(DEFAULT_Q1_TOKENIZER_SPEC)
-    )
-    q8_tokenizer_spec: Mapping[str, tuple[int, int]] = field(
-        default_factory=lambda: dict(DEFAULT_Q8_TOKENIZER_SPEC)
-    )
 
     def __post_init__(self) -> None:
         # Hydra/OmegaConf materializes YAML sequences and mappings as its own
@@ -104,22 +83,6 @@ class DataGrlConversionModule:
         object.__setattr__(
             self, "event_token_ranges", tuple(self.event_token_ranges)
         )
-        object.__setattr__(
-            self,
-            "q1_tokenizer_spec",
-            {
-                str(name): tuple(int(item) for item in specification)
-                for name, specification in self.q1_tokenizer_spec.items()
-            },
-        )
-        object.__setattr__(
-            self,
-            "q8_tokenizer_spec",
-            {
-                str(name): tuple(int(item) for item in specification)
-                for name, specification in self.q8_tokenizer_spec.items()
-            },
-        )
         if not 0.0 < self.train_frac < 1.0:
             raise ValueError("train_frac must be between zero and one")
         for name in (
@@ -128,8 +91,6 @@ class DataGrlConversionModule:
             "shard_rows",
             "row_group_rows",
             "event_bins",
-            "q1_vocab_size",
-            "q8_vocab_size",
         ):
             if int(getattr(self, name)) <= 0:
                 raise ValueError(f"{name} must be positive")
@@ -141,21 +102,6 @@ class DataGrlConversionModule:
                 f"object_order={self.object_order!r} does not contain exactly "
                 f"{sorted(expected_objects)!r}"
             )
-        for label, specification in (
-            ("q1", self.q1_tokenizer_spec),
-            ("q8", self.q8_tokenizer_spec),
-        ):
-            if set(specification) != expected_objects:
-                raise ValueError(
-                    f"{label}_tokenizer_spec does not contain exactly "
-                    f"{sorted(expected_objects)!r}"
-                )
-            for object_name, (codebook_size, num_quantizers) in specification.items():
-                if codebook_size <= 0 or num_quantizers <= 0:
-                    raise ValueError(
-                        f"Invalid {label} tokenizer specification for "
-                        f"{object_name}: {(codebook_size, num_quantizers)!r}"
-                    )
 
     @property
     def split_method(self) -> str:
@@ -170,30 +116,6 @@ class DataGrlConversionModule:
     def validate_source_metadata(self, source_uri: str, metadata: Mapping) -> None:
         if self.require_real_data and bool(metadata.get("is_mc", False)):
             raise ValueError(f"Data-only campaign received MC input: {source_uri}")
-
-    @staticmethod
-    def _model_spec(models: Mapping) -> dict[str, tuple[int, int]]:
-        return {
-            object_name: (
-                int(model.hparams.codebook_size),
-                int(model.hparams.num_quantizers),
-            )
-            for object_name, model in models.items()
-        }
-
-    def validate_tokenizers(self, models: Mapping, representation: str) -> None:
-        if representation == "q1":
-            expected = dict(self.q1_tokenizer_spec)
-        elif representation == "q8":
-            expected = dict(self.q8_tokenizer_spec)
-        else:
-            raise ValueError(f"Unknown tokenizer representation: {representation}")
-        observed = self._model_spec(models)
-        if observed != expected:
-            raise ValueError(
-                f"{representation.upper()} tokenizer specification mismatch: "
-                f"observed={observed!r} expected={expected!r}"
-            )
 
     def manifest_settings(self) -> dict:
         return {
@@ -216,13 +138,6 @@ class DataGrlConversionModule:
                 "sep": self.sep_token_id,
                 "mask": self.mask_token_id,
             },
-            "q1_vocab_size": self.q1_vocab_size,
-            "q8_vocab_size": self.q8_vocab_size,
             "require_real_data": self.require_real_data,
-            "q1_tokenizer_spec": {
-                key: list(value) for key, value in self.q1_tokenizer_spec.items()
-            },
-            "q8_tokenizer_spec": {
-                key: list(value) for key, value in self.q8_tokenizer_spec.items()
-            },
         }
+
