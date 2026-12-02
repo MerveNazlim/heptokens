@@ -882,11 +882,11 @@ def make_table(
     return table.replace_schema_metadata(metadata)
 
 
-def load_models(checkpoint_map: dict[str, str], device: torch.device) -> dict[str, LitVqVae]:
+def load_models(checkpoint_map: dict[str, str], device: torch.device, model_cls: type = LitVqVae) -> dict[str, LitVqVae]:
     models = {}
     for object_name, checkpoint in checkpoint_map.items():
         log.info("Loading %s tokenizer from %s", object_name, checkpoint)
-        model = LitVqVae.load_from_checkpoint(checkpoint, map_location=device)
+        model = model_cls.load_from_checkpoint(checkpoint, map_location=device)
         model.to(device)
         model.eval()
         models[object_name] = model

@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Create aligned Q1, Q8, and continuous pretraining Parquets in one H5 pass.
+"""Create aligned tokenized and continuous pretraining Parquets in one H5 pass.
+
+The tokenizers are configured in the Yaml config: list any number of them (RVQ Q1/Q8, 
+PQ, etc.), each with its own model class, checkpoints and saved preprocessing.
 
 The converter is intentionally group-scoped.  A production campaign assigns a
 deterministic list of H5 files to each group, runs one converter process per
@@ -12,6 +15,7 @@ from __future__ import annotations
 import argparse
 import copy
 import hashlib
+import importlib
 import json
 import logging
 import re
@@ -23,7 +27,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
 
 import tokenize_objects_to_grouped_parquet as grouped_export
 import tokenize_objects_to_parquet_with_atlasopenmagic_metadata as flat_export
@@ -49,12 +53,16 @@ DEFAULT_CONVERSION_CONFIG = (
     "configs/datamodule/data_grl_q1_q8_continuous_conversion.yaml"
 )
 
+TOKENIZER_KEYS = ("tokenizers", "continuous_from")
 
 def load_conversion_module(path: str | Path) -> DataGrlConversionModule:
     """Load the offline conversion policy from its declarative YAML."""
-    config = OmegaConf.to_container(OmegaConf.load(path), resolve=True)
-    if not isinstance(config, dict):
+    raw = OmegaConf.load(path)
+    if not isinstance(raw, DictConfig):
         raise TypeError(f"Conversion config must be a mapping: {path}")
+    for key in TOKENIZER_KEYS:
+        raw.pop(key, None)
+    config = OmegaConf.to_container(raw, resolve=True)
     target = config.pop("_target_", None)
     expected_target = (
         "heptokens.data.data_grl_conversion.DataGrlConversionModule"
@@ -77,8 +85,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     parser = argparse.ArgumentParser(
         description=(
-            "Read each H5 once and write aligned final Q1, Q8, and continuous "
-            "train/validation Parquet shards."
+            "Read each H5 once and write aligned train/validation Parquet shards "
+            "for every configured tokenizer, plus continuous features."
         )
     )
     parser.add_argument(
@@ -103,9 +111,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--datamodule-config",
         default=conversion_module.datamodule_config,
     )
-    parser.add_argument("--q1-tokenizer-checkpoints", nargs="+", required=True)
-    parser.add_argument("--q8-tokenizer-checkpoints", nargs="+", required=True)
-    parser.add_argument("--preprocess-transformers", nargs="+", required=True)
     parser.add_argument(
         "--object-order",
         nargs="+",
@@ -191,15 +196,174 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         cls_token_id=args.cls_token_id,
         sep_token_id=args.sep_token_id,
         mask_token_id=args.mask_token_id,
-        q1_vocab_size=conversion_module.q1_vocab_size,
-        q8_vocab_size=conversion_module.q8_vocab_size,
         require_real_data=(
             conversion_module.require_real_data and not args.allow_mc
         ),
-        q1_tokenizer_spec=conversion_module.q1_tokenizer_spec,
-        q8_tokenizer_spec=conversion_module.q8_tokenizer_spec,
     )
     return args
+
+
+# --------------------------------------------------------------------------
+# Tokenizer specifications
+# --------------------------------------------------------------------------
+
+# Short aliases for model_class.  Any importable "package.module.Class" also
+# works, so a new tokenization method needs no change to this converter.
+MODEL_CLASS_ALIASES = {
+    "vqvae": "heptokens.models.vq_vae.LitVqVae",
+    "pqvae": "heptokens.models.pq_vae.LitPqVae",
+}
+
+
+@dataclass(frozen=True)
+class TokenizerSpec:
+    """One tokenizer to run: it produces the ``<name>/{train,val}`` output.
+
+    ``expected_spec`` ({object: (codebook_size, num_quantizers)}) and
+    ``expected_vocab_size`` optionally pin the checkpoints a campaign accepts.
+
+    The model class must be a Lightning module with ``load_from_checkpoint``,
+    ``hparams.codebook_size`` and ``hparams.num_quantizers``, whose forward
+    returns code indices shaped [events, objects, num_quantizers] with -1 at
+    masked objects (the LitVqVae interface; LitPqVae inherits it).
+    """
+
+    name: str
+    model_class: str
+    checkpoints: dict[str, str]
+    preprocessing: dict[str, str]
+    expected_spec: dict[str, tuple[int, int]] | None = None
+    expected_vocab_size: int | None = None
+
+
+def import_model_class(path: str) -> type:
+    path = MODEL_CLASS_ALIASES.get(path, path)
+    module_name, _, class_name = path.rpartition(".")
+    if not module_name:
+        raise ValueError(
+            f"model_class {path!r} is neither an alias {sorted(MODEL_CLASS_ALIASES)} "
+            "nor a dotted import path"
+        )
+    return getattr(importlib.import_module(module_name), class_name)
+
+
+def _object_paths(value, object_order: list[str], *, label: str) -> dict[str, str]:
+    """Expand ``"<dir>/{object}.ckpt"`` or validate an explicit object mapping."""
+    if isinstance(value, str):
+        if "{object}" not in value:
+            raise ValueError(f"{label} template must contain '{{object}}': {value!r}")
+        return {name: value.format(object=name) for name in object_order}
+    if isinstance(value, dict):
+        return {str(name): str(path) for name, path in value.items()}
+    raise TypeError(f"{label} must be a '{{object}}' path template or an object mapping")
+
+
+def load_tokenizer_config(
+    path: Path, object_order: list[str]
+) -> tuple[list[TokenizerSpec], str | None]:
+    """Read the tokenizer YAML; ${oc.env:VAR} interpolation is supported."""
+    payload = OmegaConf.to_container(OmegaConf.load(path), resolve=True)
+    if not isinstance(payload, dict) or not isinstance(payload.get("tokenizers"), list):
+        raise ValueError(f"{path} must contain a 'tokenizers' list")
+    specs = []
+    for index, entry in enumerate(payload["tokenizers"]):
+        label = f"tokenizers[{index}]"
+        missing = {"name", "model_class", "checkpoints", "preprocessing"} - set(entry)
+        if missing:
+            raise ValueError(f"{label} is missing {sorted(missing)}")
+        expected_spec = entry.get("expected_spec")
+        specs.append(
+            TokenizerSpec(
+                name=str(entry["name"]),
+                model_class=str(entry["model_class"]),
+                checkpoints=_object_paths(
+                    entry["checkpoints"], object_order, label=f"{label}.checkpoints"
+                ),
+                preprocessing=_object_paths(
+                    entry["preprocessing"], object_order, label=f"{label}.preprocessing"
+                ),
+                expected_spec=(
+                    {str(k): tuple(int(x) for x in v) for k, v in expected_spec.items()}
+                    if expected_spec
+                    else None
+                ),
+                expected_vocab_size=(
+                    int(entry["expected_vocab_size"])
+                    if entry.get("expected_vocab_size") is not None
+                    else None
+                ),
+            )
+        )
+    if not specs:
+        raise ValueError(f"{path} lists no tokenizers")
+    continuous_from = payload.get("continuous_from", specs[0].name)
+    return specs, (None if continuous_from is None else str(continuous_from))
+
+
+def tokenizer_specs_from_args(
+    args: argparse.Namespace,
+) -> tuple[list[TokenizerSpec], str | None]:
+    """Read and check the tokenizers and continuous source from --tokenizer-config."""
+    specs, continuous_from = load_tokenizer_config(
+        Path(args.conversion_config), list(args.object_order)
+    )
+
+    names = [spec.name for spec in specs]
+    if len(set(names)) != len(names):
+        raise ValueError(f"Tokenizer names must be unique: {names}")
+    for name in names:
+        if name == "continuous" or not re.fullmatch(r"[a-z][a-z0-9_]*", name):
+            raise ValueError(f"Invalid tokenizer name {name!r}")
+    if continuous_from is not None and continuous_from not in names:
+        raise ValueError(f"continuous_from={continuous_from!r} is not a tokenizer: {names}")
+    for spec in specs:
+        if set(spec.preprocessing) != set(args.object_order):
+            raise ValueError(
+                "Direct conversion requires exactly one saved preprocessing transformer "
+                f"for each object ({spec.name}): "
+                f"missing={sorted(set(args.object_order) - set(spec.preprocessing))}, "
+                f"unexpected={sorted(set(spec.preprocessing) - set(args.object_order))}"
+            )
+        if spec.expected_spec is not None:
+            if set(spec.expected_spec) != set(args.object_order):
+                raise ValueError(
+                    f"{spec.name} expected_spec must list exactly {sorted(args.object_order)}"
+                )
+            for object_name, (codebook_size, num_quantizers) in spec.expected_spec.items():
+                if codebook_size <= 0 or num_quantizers <= 0:
+                    raise ValueError(
+                        f"Invalid {spec.name} expected_spec for {object_name}: "
+                        f"{(codebook_size, num_quantizers)!r}"
+                    )
+        if set(spec.checkpoints) != set(args.object_order):
+            raise ValueError(
+                f"{spec.name} needs one tokenizer checkpoint for each object: "
+                f"missing={sorted(set(args.object_order) - set(spec.checkpoints))}, "
+                f"unexpected={sorted(set(spec.checkpoints) - set(args.object_order))}"
+            )
+    return specs, continuous_from
+
+
+def validate_tokenizer(spec: TokenizerSpec, models: dict, vocabulary: dict) -> None:
+    """Check the loaded models against the tokenizer's optional YAML pins."""
+    if spec.expected_spec is not None:
+        observed = {
+            name: (int(model.hparams.codebook_size), int(model.hparams.num_quantizers))
+            for name, model in models.items()
+        }
+        if observed != spec.expected_spec:
+            raise ValueError(
+                f"{spec.name.upper()} tokenizer specification mismatch: "
+                f"observed={observed!r} expected={spec.expected_spec!r}"
+            )
+    if (
+        spec.expected_vocab_size is not None
+        and int(vocabulary["vocab_size"]) != spec.expected_vocab_size
+    ):
+        raise ValueError(
+            f"{spec.name.upper()} vocabulary is {vocabulary['vocab_size']}, expected "
+            f"{spec.expected_vocab_size}"
+        )
 
 
 @dataclass(frozen=True)
@@ -293,13 +457,17 @@ def _replace_metadata(table: pa.Table, metadata: dict[bytes, bytes]) -> pa.Table
     return table.replace_schema_metadata(metadata)
 
 
-def split_q8_and_continuous_table(
+def split_tokens_and_continuous_table(
     combined: pa.Table,
     *,
-    q8_vocabulary: dict,
+    token_vocabulary: dict,
     continuous_schema: dict,
 ) -> tuple[pa.Table, pa.Table]:
-    """Project a combined Arrow table without copying its column buffers."""
+    """Split one tokenizer's combined table into token and continuous tables.
+
+    Projects the columns without copying their buffers.
+    """
+    q8_vocabulary = token_vocabulary
     q8_columns = [name for name in combined.column_names if name not in CONTINUOUS_COLUMNS]
     continuous_columns = [
         name
@@ -323,6 +491,15 @@ def split_q8_and_continuous_table(
     return (
         _replace_metadata(combined.select(q8_columns), q8_metadata),
         _replace_metadata(combined.select(continuous_columns), continuous_metadata),
+    )
+
+
+def split_q8_and_continuous_table(
+    combined: pa.Table, *, q8_vocabulary: dict, continuous_schema: dict
+) -> tuple[pa.Table, pa.Table]:
+    """Backward-compatible name for split_tokens_and_continuous_table."""
+    return split_tokens_and_continuous_table(
+        combined, token_vocabulary=q8_vocabulary, continuous_schema=continuous_schema
     )
 
 
@@ -477,40 +654,49 @@ def encode_batch(
     args: argparse.Namespace,
     config: dict,
     collections: dict,
-    preprocessors: dict,
-    q1_models: dict,
-    q8_models: dict,
+    specs: list[TokenizerSpec],
+    preprocessors: dict[str, object],
+    models: dict[str, dict],
     device: torch.device,
-) -> tuple[dict, dict]:
-    q1_encoded = {}
-    q8_encoded = {}
+) -> dict[str, dict]:
+    """Encode one batch with every tokenizer.
+
+    Each object is read from the H5 once.  Each distinct joblib is applied
+    once and shared by the tokenizers that use it.  ``preprocessors`` maps a
+    joblib path to the loaded transformer.
+
+    Returns {tokenizer: {object: (indices, mask, preprocessed_features)}}.
+    """
+    encoded = {spec.name: {} for spec in specs}
     for object_name in args.object_order:
-        csts, object_mask = flat_export.read_collection_batch(
+        raw_csts, object_mask = flat_export.read_collection_batch(
             handle,
             collections[object_name],
             event_slice,
             num_objects=args.num_objects,
             global_mask_input=config.get("mask_input"),
         )
-        csts = flat_export.apply_object_preprocessing(
-            csts,
-            object_mask,
-            preprocessors[object_name],
-            object_name,
-        )
-        if not torch.isfinite(csts[object_mask]).all():
-            raise ValueError(
-                f"{object_name} saved preprocessing produced non-finite valid features"
+        preprocessed = {}
+        for spec in specs:
+            joblib_path = spec.preprocessing[object_name]
+            if joblib_path not in preprocessed:
+                csts = flat_export.apply_object_preprocessing(
+                    raw_csts,
+                    object_mask,
+                    preprocessors[joblib_path],
+                    object_name,
+                )
+                if not torch.isfinite(csts[object_mask]).all():
+                    raise ValueError(
+                        f"{object_name} saved preprocessing produced non-finite valid features"
+                    )
+                preprocessed[joblib_path] = csts
+            csts = preprocessed[joblib_path]
+            indices = flat_export.encode_object_batch(
+                models[spec.name][object_name], csts, object_mask, device
             )
-        q1_indices = flat_export.encode_object_batch(
-            q1_models[object_name], csts, object_mask, device
-        )
-        q8_indices = flat_export.encode_object_batch(
-            q8_models[object_name], csts, object_mask, device
-        )
-        q1_encoded[object_name] = (q1_indices, object_mask)
-        q8_encoded[object_name] = (q8_indices, object_mask, csts)
-    return q1_encoded, q8_encoded
+            encoded[spec.name][object_name] = (indices, object_mask, csts)
+    return encoded
 
 
 def convert(args: argparse.Namespace) -> dict:
@@ -533,59 +719,56 @@ def convert(args: argparse.Namespace) -> dict:
         raise ValueError(f"Datamodule config is missing collections: {missing_collections}")
 
     device = flat_export.choose_device(args.device)
-    q1_checkpoint_map = flat_export.parse_checkpoint_map(args.q1_tokenizer_checkpoints)
-    q8_checkpoint_map = flat_export.parse_checkpoint_map(args.q8_tokenizer_checkpoints)
-    preprocess_map = flat_export.parse_path_map(
-        args.preprocess_transformers, item_name="preprocess transformer"
-    )
-    if set(preprocess_map) != set(args.object_order):
-        raise ValueError(
-            "Direct conversion requires exactly one saved preprocessing transformer "
-            "for each object: "
-            f"missing={sorted(set(args.object_order) - set(preprocess_map))}, "
-            f"unexpected={sorted(set(preprocess_map) - set(args.object_order))}"
-        )
-    q1_models = flat_export.load_models(q1_checkpoint_map, device)
-    q8_models = flat_export.load_models(q8_checkpoint_map, device)
-    preprocessors = flat_export.load_preprocessors(preprocess_map)
-    flat_export.validate_export_inputs(
-        q1_models, collections, args.object_order, preprocessors
-    )
-    flat_export.validate_export_inputs(
-        q8_models, collections, args.object_order, preprocessors
-    )
-    conversion_module.validate_tokenizers(q1_models, "q1")
-    conversion_module.validate_tokenizers(q8_models, "q8")
+    specs, continuous_from = tokenizer_specs_from_args(args)
+    names = [spec.name for spec in specs]
+    representations = (*names, "continuous") if continuous_from else tuple(names)
 
+    models = {
+        spec.name: flat_export.load_models(
+            spec.checkpoints, device, import_model_class(spec.model_class)
+        )
+        for spec in specs
+    }
+    preprocessors = flat_export.load_preprocessors(
+        {path: path for spec in specs for path in spec.preprocessing.values()}
+    )
     event_range_map = flat_export.parse_event_range_map(args.event_token_ranges)
-    q1_vocabulary = grouped_export.build_grouped_vocabulary(
-        q1_models, args.event_token_inputs, event_range_map, args
-    )
-    q8_vocabulary = grouped_export.build_grouped_vocabulary(
-        q8_models, args.event_token_inputs, event_range_map, args
-    )
-    if int(q1_vocabulary["vocab_size"]) != conversion_module.q1_vocab_size:
-        raise ValueError(
-            f"Q1 vocabulary is {q1_vocabulary['vocab_size']}, expected "
-            f"{conversion_module.q1_vocab_size}"
+    vocabularies = {}
+    for spec in specs:
+        flat_export.validate_export_inputs(
+            models[spec.name],
+            collections,
+            args.object_order,
+            {name: preprocessors[path] for name, path in spec.preprocessing.items()},
         )
-    if int(q8_vocabulary["vocab_size"]) != conversion_module.q8_vocab_size:
-        raise ValueError(
-            f"Q8 vocabulary is {q8_vocabulary['vocab_size']}, expected "
-            f"{conversion_module.q8_vocab_size}"
+        vocabularies[spec.name] = grouped_export.build_grouped_vocabulary(
+            models[spec.name], args.event_token_inputs, event_range_map, args
         )
-    if q1_vocabulary["event_tokens"] != q8_vocabulary["event_tokens"]:
-        raise ValueError("Q1 and Q8 event-token vocabularies differ")
+        validate_tokenizer(spec, models[spec.name], vocabularies[spec.name])
+    reference = names[0]
+    for name in names[1:]:
+        if vocabularies[name]["event_tokens"] != vocabularies[reference]["event_tokens"]:
+            raise ValueError(
+                f"{reference.upper()} and {name.upper()} event-token vocabularies differ"
+            )
+    event_token_specs = vocabularies[reference]["event_tokens"]
 
-    continuous_schema = build_continuous_schema(
-        collections=collections,
-        object_order=list(q8_vocabulary["objects"]),
-        event_token_specs=q8_vocabulary["event_tokens"],
-        type_ids=flat_export.TYPE_IDS,
-        include_decoded_q8=False,
-    )
-    q8_assembly_vocabulary = copy.deepcopy(q8_vocabulary)
-    q8_assembly_vocabulary["continuous_schema"] = continuous_schema
+    continuous_schema = None
+    assembly_vocabularies = dict(vocabularies)
+    if continuous_from:
+        # The continuous columns are assembled in the same pass as this
+        # tokenizer, from the features its joblibs produced.
+        continuous_schema = build_continuous_schema(
+            collections=collections,
+            object_order=list(vocabularies[continuous_from]["objects"]),
+            event_token_specs=event_token_specs,
+            type_ids=flat_export.TYPE_IDS,
+            include_decoded_q8=False,
+        )
+        assembly_vocabularies[continuous_from] = copy.deepcopy(
+            vocabularies[continuous_from]
+        )
+        assembly_vocabularies[continuous_from]["continuous_schema"] = continuous_schema
 
     train_writer = AlignedShardWriter(
         args.output_dir,
@@ -595,6 +778,7 @@ def convert(args: argparse.Namespace) -> dict:
         row_group_rows=args.row_group_rows,
         compression=args.compression,
         seed=args.seed + 1,
+        representations=representations,
     )
     val_writer = AlignedShardWriter(
         args.output_dir,
@@ -604,6 +788,7 @@ def convert(args: argparse.Namespace) -> dict:
         row_group_rows=args.row_group_rows,
         compression=args.compression,
         seed=args.seed + 2,
+        representations=representations,
     )
     membership_digest = hashlib.sha256()
     valid_input_files, source_counts, invalid_sources = preflight_input_files(
@@ -644,84 +829,71 @@ def convert(args: argparse.Namespace) -> dict:
                     end = min(start + args.batch_size, total_events)
                     event_slice = slice(start, end)
                     batch_events = end - start
-                    q1_encoded, q8_encoded = encode_batch(
+                    encoded = encode_batch(
                         handle=handle,
                         event_slice=event_slice,
                         args=args,
                         config=config,
                         collections=collections,
+                        specs=specs,
                         preprocessors=preprocessors,
-                        q1_models=q1_models,
-                        q8_models=q8_models,
+                        models=models,
                         device=device,
                     )
                     event_tokens = flat_export.read_event_token_values(
-                        handle, q8_vocabulary["event_tokens"], event_slice
+                        handle, event_token_specs, event_slice
                     )
                     event_values = flat_export.read_normalized_event_values(
-                        handle, q8_vocabulary["event_tokens"], event_slice
+                        handle, event_token_specs, event_slice
                     )
 
-                    q1_tokens, q1_mask, q1_types = grouped_export.assemble_grouped_rows(
-                        q1_encoded,
-                        event_tokens,
-                        batch_events,
-                        q1_vocabulary,
-                        args,
-                    )
-                    q8_tokens, q8_mask, q8_types, continuous_columns = (
-                        grouped_export.assemble_grouped_rows(
-                            q8_encoded,
+                    tables = {}
+                    reference_layout = None
+                    for name in names:
+                        carries_continuous = name == continuous_from
+                        assembled = grouped_export.assemble_grouped_rows(
+                            encoded[name],
                             event_tokens,
                             batch_events,
-                            q8_assembly_vocabulary,
+                            assembly_vocabularies[name],
                             args,
-                            event_values=event_values,
+                            event_values=event_values if carries_continuous else None,
                         )
-                    )
-                    if not np.array_equal(q1_mask, q8_mask):
-                        raise ValueError(
-                            f"Q1/Q8 sequence masks differ for {input_file.source_uri} "
-                            f"events {start}:{end}"
+                        tokens, mask, type_ids = assembled[:3]
+                        if reference_layout is None:
+                            reference_layout = (name, mask, type_ids)
+                        else:
+                            if not np.array_equal(reference_layout[1], mask):
+                                raise ValueError(
+                                    f"{reference_layout[0].upper()}/{name.upper()} sequence "
+                                    f"masks differ for {input_file.source_uri} "
+                                    f"events {start}:{end}"
+                                )
+                            if not np.array_equal(reference_layout[2], type_ids):
+                                raise ValueError(
+                                    f"{reference_layout[0].upper()}/{name.upper()} type IDs "
+                                    f"differ for {input_file.source_uri} "
+                                    f"events {start}:{end}"
+                                )
+                        table = grouped_export.make_grouped_table(
+                            tokens,
+                            mask,
+                            type_ids,
+                            start_index=start,
+                            source_file=input_file.source_uri,
+                            sample_metadata=sample_metadata,
+                            write_legacy_columns=False,
+                            vocabulary=assembly_vocabularies[name],
+                            extra_columns=assembled[3] if carries_continuous else None,
                         )
-                    if not np.array_equal(q1_types, q8_types):
-                        raise ValueError(
-                            f"Q1/Q8 type IDs differ for {input_file.source_uri} "
-                            f"events {start}:{end}"
-                        )
-
-                    q1_table = grouped_export.make_grouped_table(
-                        q1_tokens,
-                        q1_mask,
-                        q1_types,
-                        start_index=start,
-                        source_file=input_file.source_uri,
-                        sample_metadata=sample_metadata,
-                        write_legacy_columns=False,
-                        vocabulary=q1_vocabulary,
-                        extra_columns=None,
-                    )
-                    combined_q8_table = grouped_export.make_grouped_table(
-                        q8_tokens,
-                        q8_mask,
-                        q8_types,
-                        start_index=start,
-                        source_file=input_file.source_uri,
-                        sample_metadata=sample_metadata,
-                        write_legacy_columns=False,
-                        vocabulary=q8_assembly_vocabulary,
-                        extra_columns=continuous_columns,
-                    )
-                    q8_table, continuous_table = split_q8_and_continuous_table(
-                        combined_q8_table,
-                        q8_vocabulary=q8_vocabulary,
-                        continuous_schema=continuous_schema,
-                    )
-                    tables = {
-                        "q1": q1_table,
-                        "q8": q8_table,
-                        "continuous": continuous_table,
-                    }
+                        if carries_continuous:
+                            table, tables["continuous"] = split_tokens_and_continuous_table(
+                                table,
+                                token_vocabulary=vocabularies[name],
+                                continuous_schema=continuous_schema,
+                            )
+                        tables[name] = table
+                    tables = {name: tables[name] for name in representations}
                     assert_aligned_tables(tables)
 
                     event_indices = np.arange(start, end, dtype=np.uint64)
@@ -772,7 +944,7 @@ def convert(args: argparse.Namespace) -> dict:
     manifest = {
         "format_version": 1,
         "group_id": group_id,
-        "representations": list(REPRESENTATIONS),
+        "representations": list(representations),
         "conversion_config": str(args.conversion_config),
         "conversion_settings": conversion_module.manifest_settings(),
         "seed": args.seed,
@@ -780,11 +952,27 @@ def convert(args: argparse.Namespace) -> dict:
         "split_method": conversion_module.split_method,
         "membership_sha256": membership_digest.hexdigest(),
         "max_seq_length": args.max_seq_length,
-        "q1_vocab_size": q1_vocabulary["vocab_size"],
-        "q1_max_quantizers": q1_vocabulary["max_quantizers"],
-        "q8_vocab_size": q8_vocabulary["vocab_size"],
-        "q8_max_quantizers": q8_vocabulary["max_quantizers"],
-        "continuous_max_feature_dim": continuous_schema["max_feature_dim"],
+        # <name>_vocab_size / <name>_max_quantizers for every tokenizer output.
+        **{
+            f"{name}_{key}": vocabularies[name][key]
+            for name in names
+            for key in ("vocab_size", "max_quantizers")
+        },
+        "tokenizers": {
+            spec.name: {
+                "model_class": MODEL_CLASS_ALIASES.get(spec.model_class, spec.model_class),
+                "checkpoints": spec.checkpoints,
+                "preprocessing": spec.preprocessing,
+                "expected_spec": (
+                    {name: list(value) for name, value in spec.expected_spec.items()}
+                    if spec.expected_spec is not None
+                    else None
+                ),
+                "expected_vocab_size": spec.expected_vocab_size,
+            }
+            for spec in specs
+        },
+        "continuous_source": continuous_from,
         "input_file_count": len(input_files),
         "valid_input_file_count": len(valid_input_files),
         "invalid_input_file_count": len(invalid_sources),
@@ -798,9 +986,11 @@ def convert(args: argparse.Namespace) -> dict:
                 "train": train_writer.files[representation],
                 "val": val_writer.files[representation],
             }
-            for representation in REPRESENTATIONS
+            for representation in representations
         },
     }
+    if continuous_schema is not None:
+        manifest["continuous_max_feature_dim"] = continuous_schema["max_feature_dim"]
     status_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     success_path.write_text(
         f"group_id={group_id}\n"
