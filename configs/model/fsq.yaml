@@ -1,0 +1,37 @@
+# configs/model/fsq.yaml
+# Residual FSQ (LitResidualFSQ). num_quantizers=1 is plain FSQ; set more stages for residual FSQ,
+# e.g. model=fsq model.num_quantizers=8. (Was rfsq.yaml; LitFSQ was removed.)
+_target_: heptokens.models.fsq.LitResidualFSQ
+encoder:
+  _target_: heptokens.models.coders.Encoder
+  _partial_: true
+  model:
+    _target_: heptokens.models.coders.CoderModel
+    _partial_: true
+    hidden_dims: [128, 256, 512]
+decoder:
+  _target_: heptokens.models.coders.Decoder
+  _partial_: true
+  model:
+    _target_: heptokens.models.coders.CoderModel
+    _partial_: true
+    hidden_dims: [128, 256, 512]
+
+# Residual FSQ: num_quantizers stages share the same levels; each token is
+# num_quantizers indices. Latent dim = len(levels),
+# codebook size per stage = prod(levels) (here 8*5*5*5 = 1000).
+levels: [8, 5, 5, 5]
+num_quantizers: 1
+# Reconstruction loss: l1 (as the VQ-VAE) or mse.
+recon_loss: l1
+
+learning_rate: 1e-3
+optimizer:
+  _target_: torch.optim.Adam
+  _partial_: true
+  lr: 1.0e-3
+scheduler:
+  _target_: heptokens.models.utils.warmup_cosine_scheduler
+  _partial_: true
+  warmup_epochs: 5
+  min_lr: 1.0e-6

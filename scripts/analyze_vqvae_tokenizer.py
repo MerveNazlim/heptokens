@@ -120,6 +120,19 @@ def parse_args() -> argparse.Namespace:
         "--output-dir",
         help="Directory for plots. Defaults to <run-dir>/figures/tokenizer_analysis.",
     )
+
+
+    parser.add_argument(
+        "--model-type",
+        choices=["vqvae", "fsq"],
+        default="vqvae",
+        help=(
+            "Model architecture stored in the checkpoint. "
+            "'vqvae' loads LitVqVae (RVQ, default); "
+            "'fsq' loads LitResidualFSQ (Finite square)"
+        ),
+    )
+
     parser.add_argument(
         "--num-events-per-file",
         type=int,
@@ -178,6 +191,22 @@ def parse_args() -> argparse.Namespace:
         if args.max_derived_events <= 0:
             parser.error("--max-derived-events must be positive")
     return args
+
+def model_cls_from_type(model_type: str) -> type:
+    """Return the Lightning model class for the given model-type string."""
+    if model_type == "fsq":
+        from heptokens.models.fsq import LitResidualFSQ, ResidualFSQ
+        return LitResidualFSQ
+    if model_type == "vqvae":
+        return LitVqVae
+    raise ValueError(f"Unknown model type: {model_type!r}. Choose 'vqvae' or 'fsq'.")
+
+
+# Wrapper that takes the first two outputs of encode(): the quantized latent and the indices.
+# LitVqVae.encode returns (z_q, indices, loss); LitResidualFSQ.encode returns (z_hat, indices).
+def encode_quantized(model, batch: dict) -> tuple[torch.Tensor, torch.Tensor]:
+    encoded = model.encode(batch)
+    return encoded[0], encoded[1]
 
 
 def choose_device(device: str) -> torch.device:
@@ -350,7 +379,7 @@ def collect_diagnostics_from_loader(
     with torch.no_grad():
         for batch in loader:
             batch = to_device(batch, device)
-            z_q, indices, _ = model.encode(batch)
+            z_q, indices = encode_quantized(model, batch)
             recon = model.decode(z_q, batch)
 
             mask = batch["mask"].bool()
@@ -908,10 +937,12 @@ def invariant_mass(lep_a: dict, lep_b: dict) -> float:
     return float(np.sqrt(max(m2, 0.0)))
 
 
-def load_analysis_model(run_dir: Path, checkpoint: str | None, device: torch.device) -> LitVqVae:
+def load_analysis_model(
+    run_dir: Path, checkpoint: str | None, device: torch.device, model_type: str = "vqvae"
+) -> LitVqVae:
     ckpt = find_checkpoint(run_dir, checkpoint)
     log.info("Loading %s", ckpt)
-    model = LitVqVae.load_from_checkpoint(ckpt, map_location=device)
+    model = model_cls_from_type(model_type).load_from_checkpoint(ckpt, map_location=device)
     model.to(device)
     model.eval()
     return model
@@ -924,7 +955,7 @@ def decode_event_batch(
     cst_inverse_transformer=None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     batch = to_device(batch, device)
-    z_q, _, _ = model.encode(batch)
+    z_q, _ = encode_quantized(model, batch)
     recon = model.decode(z_q, batch)
     original = batch["csts"].detach().cpu().float().numpy().copy()
     reconstruction = recon.detach().cpu().float().numpy().copy()
@@ -1218,8 +1249,8 @@ def run_derived_lepton_diagnostics(
         if transforms and not callable(getattr(inverse, "inverse_transform", None)):
             raise ValueError("Derived diagnostics require invertible saved object preprocessing")
         inverse_transformers.append(inverse)
-    electron_model = load_analysis_model(electron_run_dir, None, device)
-    muon_model = load_analysis_model(muon_run_dir, None, device)
+    electron_model = load_analysis_model(electron_run_dir, None, device, args.model_type)
+    muon_model = load_analysis_model(muon_run_dir, None, device, args.model_type)
 
     electron_feature_names = feature_names_from_cfg(electron_cfg, feature_count_from_cfg(electron_cfg))
     muon_feature_names = feature_names_from_cfg(muon_cfg, feature_count_from_cfg(muon_cfg))
@@ -1279,7 +1310,7 @@ def main() -> None:
 
     device = choose_device(args.device)
     log.info("Loading %s", checkpoint)
-    model = LitVqVae.load_from_checkpoint(checkpoint, map_location=device)
+    model = model_cls_from_type(args.model_type).load_from_checkpoint(checkpoint, map_location=device)
     model.to(device)
     model.eval()
 
@@ -1299,7 +1330,7 @@ def main() -> None:
 
     feature_names = feature_names_from_cfg(cfg, original.shape[1])
     object_name = object_name_from_cfg(cfg)
-    codebook_size = int(getattr(model.hparams, "codebook_size", cfg.model.codebook_size))
+    codebook_size = int(model.hparams.codebook_size)
     counts = codebook_counts(indices, codebook_size)
     reco_metrics = reconstruction_metrics(original, reconstruction, feature_names)
     usage_summary = codebook_summary(counts)

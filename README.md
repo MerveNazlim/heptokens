@@ -120,6 +120,8 @@ Example Q1 jet training, using the same input list as preprocessing:
       trainer.val_check_interval=1.0 trainer.check_val_every_n_epoch=1 \
       logger.offline=true
 
+Default model is vqvae, fsq is also supported. Use model=fsq for residual FSQ, e.g. model=fsq 'model.levels=[4,4,4,2,2,2,2,2]' model.num_quantizers=8
+
 The epoch validation overrides are needed for small runs; the base training
 config otherwise validates every 5,000 batches. Checkpoints and full_config.yaml
 are saved under $WORK/results/object_tokenizers/jets_q1/.
@@ -139,7 +141,7 @@ Evaluate a trained tokenizer:
 
     pixi run python scripts/analyze_vqvae_tokenizer.py \
       --run-dir "$WORK/results/object_tokenizers/jets_q1" \
-      --split val --device auto
+      --split val --device auto --model-type vqvae
 
 The evaluator uses the saved configuration, preprocessing and best.ckpt (falling
 back to last.ckpt). It writes reconstruction plots/metrics and per-quantizer
