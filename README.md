@@ -139,7 +139,7 @@ Evaluate a trained tokenizer:
 
     pixi run python scripts/analyze_vqvae_tokenizer.py \
       --run-dir "$WORK/results/object_tokenizers/jets_q1" \
-      --split val --device auto
+      --split val --device auto --model-type vqvae
 
 The evaluator uses the saved configuration, preprocessing and best.ckpt (falling
 back to last.ckpt). It writes reconstruction plots/metrics and per-quantizer
