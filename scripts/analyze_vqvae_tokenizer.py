@@ -208,8 +208,6 @@ def parse_args() -> argparse.Namespace:
 
 
 
-# All three model types (LitVqVae, LitPqVae, LitResidualFSQ) provide
-# encode_with_encoder_output(batch) -> (quantized latent, indices, loss, encoder output).
 def model_cls_from_type(model_type: str) -> type:
     """Return the Lightning model class for the given model-type string."""
     if model_type == "pqvae":
@@ -1459,7 +1457,7 @@ def main() -> None:
 
     feature_names = feature_names_from_cfg(cfg, original.shape[1])
     object_name = object_name_from_cfg(cfg)
-    codebook_size = int(model.hparams.codebook_size)
+    codebook_size = int(getattr(model.hparams, "codebook_size", cfg.model.codebook_size))
     counts = codebook_counts(indices, codebook_size)
     reco_metrics = reconstruction_metrics(original, reconstruction, feature_names)
     usage_summary = codebook_summary(counts)

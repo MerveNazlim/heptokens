@@ -59,6 +59,7 @@ class LitResidualFSQ(ScheduledOptimiserMixin, LightningModule):
     ):
         super().__init__()
         self.save_hyperparameters()
+        # Always prod(levels); overrides the config placeholder (model.codebook_size: -1).
         self.hparams["codebook_size"] = math.prod(list(levels))
 
         self.learning_rate = learning_rate

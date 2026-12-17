@@ -22,6 +22,9 @@ decoder:
 # codebook size per stage = prod(levels) (here 8*5*5*5 = 1000).
 levels: [8, 5, 5, 5]
 num_quantizers: 1
+# Codebook is  a placeholder never used but set to be keep compatibility with other models in eval
+# the model always sets hparams.codebook_size = prod(levels).
+codebook_size: -1
 # Reconstruction loss: l1 (as the VQ-VAE) or mse.
 recon_loss: l1
 
