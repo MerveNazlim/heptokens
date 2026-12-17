@@ -104,6 +104,7 @@ FEATURE_LABELS = {
 _QUANTIZER_LABELS = {
     "vqvae": "quantizer",
     "pqvae": "subspace",
+    "fsq": "stage",
 }
 
 
@@ -132,23 +133,13 @@ def parse_args() -> argparse.Namespace:
 
     parser.add_argument(
         "--model-type",
-        choices=["vqvae", "fsq"],
+        choices=["vqvae", "pqvae", "fsq"],
         default="vqvae",
         help=(
             "Model architecture stored in the checkpoint. "
             "'vqvae' loads LitVqVae (RVQ, default); "
-            "'fsq' loads LitResidualFSQ (Finite square)"
-        ),
-    )
-
-    parser.add_argument(
-        "--model-type",
-        choices=["vqvae", "pqvae"],
-        default="vqvae",
-        help=(
-            "Model architecture stored in the checkpoint. "
-            "'vqvae' loads LitVqVae (RVQ, default); "
-            "'pqvae' loads LitPqVae (Product Quantization)."
+            "'pqvae' loads LitPqVae (Product Quantization); "
+            "'fsq' loads LitResidualFSQ (residual finite scalar quantization)."
         ),
     )
     parser.add_argument(
@@ -215,31 +206,21 @@ def parse_args() -> argparse.Namespace:
             parser.error("--max-derived-events must be positive")
     return args
 
-def model_cls_from_type(model_type: str) -> type:
-    """Return the Lightning model class for the given model-type string."""
-    if model_type == "fsq":
-        from heptokens.models.fsq import LitResidualFSQ, ResidualFSQ
-        return LitResidualFSQ
-    if model_type == "vqvae":
-        return LitVqVae
-    raise ValueError(f"Unknown model type: {model_type!r}. Choose 'vqvae' or 'fsq'.")
 
 
-# Wrapper that takes the first two outputs of encode(): the quantized latent and the indices.
-# LitVqVae.encode returns (z_q, indices, loss); LitResidualFSQ.encode returns (z_hat, indices).
-def encode_quantized(model, batch: dict) -> tuple[torch.Tensor, torch.Tensor]:
-    encoded = model.encode(batch)
-    return encoded[0], encoded[1]
-
-
+# All three model types (LitVqVae, LitPqVae, LitResidualFSQ) provide
+# encode_with_encoder_output(batch) -> (quantized latent, indices, loss, encoder output).
 def model_cls_from_type(model_type: str) -> type:
     """Return the Lightning model class for the given model-type string."""
     if model_type == "pqvae":
         from heptokens.models.pq_vae import LitPqVae  # imported lazily so vqvae needs no pq dep
         return LitPqVae
+    if model_type == "fsq":
+        from heptokens.models.fsq import LitResidualFSQ, ResidualFSQ
+        return LitResidualFSQ
     if model_type == "vqvae":
         return LitVqVae
-    raise ValueError(f"Unknown model type: {model_type!r}. Choose 'vqvae' or 'pqvae'.")
+    raise ValueError(f"Unknown model type: {model_type!r}. Choose 'vqvae', 'pqvae' or 'fsq'.")
 
 def choose_device(device: str) -> torch.device:
     if device == "auto":
@@ -411,7 +392,7 @@ def collect_diagnostics_from_loader(
     with torch.no_grad():
         for batch in loader:
             batch = to_device(batch, device)
-            z_q, indices = encode_quantized(model, batch)
+            z_q, indices, _, _ = model.encode_with_encoder_output(batch)
             recon = model.decode(z_q, batch)
 
             mask = batch["mask"].bool()
@@ -1101,7 +1082,7 @@ def decode_event_batch(
     cst_inverse_transformer=None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     batch = to_device(batch, device)
-    z_q, _ = encode_quantized(model, batch)
+    z_q, _, _, _ = model.encode_with_encoder_output(batch)
     recon = model.decode(z_q, batch)
     original = batch["csts"].detach().cpu().float().numpy().copy()
     reconstruction = recon.detach().cpu().float().numpy().copy()

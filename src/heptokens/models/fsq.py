@@ -188,6 +188,18 @@ class LitResidualFSQ(ScheduledOptimiserMixin, LightningModule):
         indices = indices.masked_fill(~mask.unsqueeze(-1), -1)  # padding -> -1
         return z_hat, indices
 
+    def encode_with_encoder_output(
+        self, batch: Dict[str, torch.Tensor]
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Same outputs as LitVqVae.encode_with_encoder_output: (z_hat, indices, loss, z_e).
+        FSQ has no commitment loss, so loss is a zero scalar; z_e is the encoder output
+        before quantization [batch_size, n_csts, levels_dim].
+        """
+        z_e = self.latent(batch)
+        z_hat, indices = self.vector_quantization.n_quantize(z_e)
+        indices = indices.masked_fill(~batch["mask"].bool().unsqueeze(-1), -1)  # padding -> -1
+        return z_hat, indices, z_e.new_zeros(()), z_e
+
     def decode(self, z_hat: torch.Tensor, batch: Dict[str, torch.Tensor]) -> torch.Tensor:
         """Decode quantized codes.
 
