@@ -120,6 +120,27 @@ Example Q1 jet training, using the same input list as preprocessing:
       trainer.val_check_interval=1.0 trainer.check_val_every_n_epoch=1 \
       logger.offline=true
 
+FSQ tokenizer is also an option, the example training is:
+
+    pixi run python scripts/train.py \
+      datamodule=atlas_event_object_iterable model=fsq callbacks=event_tokenizer \
+      seed=42 output_dir="$WORK/results" project_name=object_tokenizers \
+      network_name=jets_fsq_q1 \
+      "datamodule.data_paths=[/data/mc_001.h5,/data/data_001.h5]" \
+      "datamodule.data_domains=[mc,data]" \
+      datamodule.seed=42 datamodule.object_type=jets \
+      datamodule.batch_size=1024 datamodule.num_workers=3 \
+      datamodule.multiprocessing_context=spawn datamodule.shuffle_mode=buffered \
+      "model.levels=[8,8,8,6,5]" model.num_quantizers=1 \
+      +datamodule.transforms.preprocess._target_=heptokens.data.collation.preprocess_objects_batch \
+      +datamodule.transforms.preprocess._partial_=true \
+      +datamodule.transforms.preprocess.cst_fn._target_=joblib.load \
+      +datamodule.transforms.preprocess.cst_fn.filename="$WORK/preprocessing/jets_log_standard.joblib" \
+      trainer.max_epochs=20 trainer.accelerator=gpu trainer.devices=1 \
+      trainer.val_check_interval=1.0 trainer.check_val_every_n_epoch=1 \
+      logger.offline=true
+
+
 The epoch validation overrides are needed for small runs; the base training
 config otherwise validates every 5,000 batches. Checkpoints and full_config.yaml
 are saved under $WORK/results/object_tokenizers/jets_q1/.
@@ -139,7 +160,7 @@ Evaluate a trained tokenizer:
 
     pixi run python scripts/analyze_vqvae_tokenizer.py \
       --run-dir "$WORK/results/object_tokenizers/jets_q1" \
-      --split val --device auto
+      --split val --device auto --model-type vqvae
 
 The evaluator uses the saved configuration, preprocessing and best.ckpt (falling
 back to last.ckpt). It writes reconstruction plots/metrics and per-quantizer
