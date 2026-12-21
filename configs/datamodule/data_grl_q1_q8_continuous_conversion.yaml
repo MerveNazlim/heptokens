@@ -32,21 +32,32 @@ pad_token_id: 0
 cls_token_id: 1
 sep_token_id: 2
 mask_token_id: 3
-q1_vocab_size: 98820
-q8_vocab_size: 131588
 
-q1_tokenizer_spec:
-  electrons: [16384, 1]
-  muons: [16384, 1]
-  taus: [16384, 1]
-  photons: [16384, 1]
-  jets: [16384, 1]
-  tracks: [16384, 1]
+tokenizers:
+  - name: q1
+    model_class: vqvae
+    checkpoints: ${oc.env:WORK}/artifacts/q1/{object}.ckpt
+    preprocessing: ${oc.env:WORK}/artifacts/preprocessing/{object}.joblib
+    expected_vocab_size: 98820
+    expected_spec:
+      electrons: [16384, 1]
+      muons: [16384, 1]
+      taus: [16384, 1]
+      photons: [16384, 1]
+      jets: [16384, 1]
+      tracks: [16384, 1]
 
-q8_tokenizer_spec:
-  electrons: [2048, 8]
-  muons: [2048, 8]
-  taus: [4096, 8]
-  photons: [2048, 8]
-  jets: [2048, 8]
-  tracks: [4096, 8]
+  - name: q8
+    model_class: vqvae
+    checkpoints: ${oc.env:WORK}/artifacts/q8/{object}.ckpt
+    preprocessing: ${oc.env:WORK}/artifacts/preprocessing/{object}.joblib
+    expected_vocab_size: 131588
+    expected_spec:
+      electrons: [2048, 8]
+      muons: [2048, 8]
+      taus: [4096, 8]
+      photons: [2048, 8]
+      jets: [2048, 8]
+      tracks: [4096, 8]
+
+continuous_from: q8
