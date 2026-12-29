@@ -428,6 +428,24 @@ class LitVqVae(ScheduledOptimiserMixin, LightningModule):
         self._dead_code_reset_sample = None
         return n_reset, reset_stats
 
+    def _quantize(
+        self, z_e: torch.Tensor, mask: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Quantize valid positions only.
+
+        The quantizer has no mask argument, so padding passed to it would enter the EMA
+        codebook updates and dilute the commitment loss. Padded positions get a zero latent.
+        """
+        valid = mask.bool()
+        if valid.shape != z_e.shape[:-1] or valid.all() or not valid.any():
+            return self.vector_quantization(z_e)
+        z_q_valid, indices_valid, commit_loss = self.vector_quantization(z_e[valid])
+        z_q = z_q_valid.new_zeros(z_e.shape)
+        z_q[valid] = z_q_valid
+        indices = indices_valid.new_zeros((len(indices_valid), *valid.shape))
+        indices[:, valid] = indices_valid
+        return z_q, indices, commit_loss
+
     def encode(
         self, batch: Dict[str, torch.Tensor]
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -447,7 +465,7 @@ class LitVqVae(ScheduledOptimiserMixin, LightningModule):
         z_e = self.encoder(batch)  # [batch_size, n_csts, codebook_dim]
 
         # Quantize
-        z_q, indices_batched, commit_loss = self.vector_quantization(z_e)
+        z_q, indices_batched, commit_loss = self._quantize(z_e, batch["mask"])
 
         # Move dimensions [n_codes, batch_dim, n_csts] -> [batch_dim, n_csts, n_codes]
         indices = indices_batched.permute(1, 2, 0).contiguous()
@@ -460,7 +478,7 @@ class LitVqVae(ScheduledOptimiserMixin, LightningModule):
         self, batch: Dict[str, torch.Tensor]
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         z_e = self.encoder(batch)
-        z_q, indices_batched, commit_loss = self.vector_quantization(z_e)
+        z_q, indices_batched, commit_loss = self._quantize(z_e, batch["mask"])
         indices = indices_batched.permute(1, 2, 0).contiguous()
         indices = indices.masked_fill(~batch["mask"].unsqueeze(-1), -1)
         return z_q, indices, commit_loss.mean(), z_e
