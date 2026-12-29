@@ -431,19 +431,58 @@ class LitVqVae(ScheduledOptimiserMixin, LightningModule):
     def _quantize(
         self, z_e: torch.Tensor, mask: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Quantize valid positions only.
+        """Replace each latent vector by its nearest codes, for real objects only.
 
-        The quantizer has no mask argument, so padding passed to it would enter the EMA
-        codebook updates and dilute the commitment loss. Padded positions get a zero latent.
+        Why this is needed
+        ------------------
+        Events have different numbers of objects, but a batch must be rectangular. So each
+        event is filled up with empty slots ("padding"), and `mask` says which slots are real:
+
+            event with 2 electrons, 5 slots:   [e1, e2, 0, 0, 0]
+            mask:                              [ T,  T, F, F, F]
+
+        During training, the quantizer library does two things with everything it is given:
+            1. it moves the codebook entries towards the vectors it sees (a running average);
+            2. it averages the commitment loss over all vectors.
+        It does not know about the mask. If it saw the padding too, then (1) one codebook entry
+        would mostly describe empty slots, and (2) the loss would be too small, because the
+        empty slots add almost nothing to the sum but are still counted in the average.
+
+        So we take out the real objects, quantize only those, and put the results back.
+
+        Shapes: B = events in the batch, N = slots per event, D = latent size,
+                Q = number of quantizers, n_valid = number of real objects in the batch.
+
+        Args:
+            z_e: Encoder output, shape [B, N, D].
+            mask: True for real objects, shape [B, N].
+
+        Returns:
+            z_q: Quantized vectors, shape [B, N, D]. Zero in empty slots.
+            indices: Chosen codes, shape [Q, B, N]. Zero in empty slots; encode() then
+                changes those to -1.
+            commit_loss: Commitment loss, one value per quantizer.
         """
         valid = mask.bool()
+
+        # Use the simple path when there is nothing to remove (no padding at all), when there
+        # is nothing to keep (only padding), or when the encoder gives one vector per event,
+        # so that the mask does not describe its output.
         if valid.shape != z_e.shape[:-1] or valid.all() or not valid.any():
             return self.vector_quantization(z_e)
+
+        # z_e[valid] picks out the real objects: [B, N, D] -> [n_valid, D].
         z_q_valid, indices_valid, commit_loss = self.vector_quantization(z_e[valid])
+
+        # Put the quantized vectors back in their slots. new_zeros makes an array of zeros
+        # with the same data type and on the same device (CPU or GPU).
         z_q = z_q_valid.new_zeros(z_e.shape)
         z_q[valid] = z_q_valid
+
+        # The same for the codes. Here the quantizer axis Q comes first.
         indices = indices_valid.new_zeros((len(indices_valid), *valid.shape))
         indices[:, valid] = indices_valid
+
         return z_q, indices, commit_loss
 
     def encode(
